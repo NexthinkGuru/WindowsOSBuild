@@ -1,0 +1,47 @@
+<!--
+  Synthetic fixture for CI\Get-LatestOSBuild.Hardening.Tests.ps1 - NOT a live capture.
+
+  Hand-built to exercise the module's release-health table parser (Public\Get-LatestOSBuild.ps1,
+  the "All other OS" branch) with known, deterministic data:
+    - Two versions ("25H2", "24H2") so a lookup for a THIRD, well-formed-but-nonexistent
+      version ("24H1") produces a "not found - versions available: 25H2, 24H2" error.
+    - The 25H2 table's rows are written in a deliberately WRONG (non-chronological) order,
+      to prove the module now sorts by 'Availability date' rather than trusting page order.
+    - Two of those rows share the same 'Availability date' with different Build numbers, to
+      prove the Build tie-break is deterministic.
+    - One row of each Update type letter (B, C/D, OOB) to exercise Preview/Out-of-band
+      classification alongside the sort.
+
+  Structure mirrors what Get-LatestOSBuild.ps1 actually expects from the real page:
+    - Two throwaway <table> elements occupy $Tables[0] and $Tables[1] (the real page always
+      has non-history tables before the per-version history tables).
+    - Each version is a <strong>Version X (OS build N)</strong> immediately followed by a
+      <table id="historyTable_N"> - order of the <strong> elements determines TableNumber
+      (index into $Tables), not the numeric suffix on the id attribute.
+    - Each history table's first <tr> uses <th> (column titles); data rows use <td>. All rows
+      are direct children of <table> (no <thead>/<tbody>), matching the live page's markup -
+      the parser's title lookup walks $Cells[0].ParentNode.ParentNode, which only reaches the
+      <th> row when there's no intervening <thead>/<tbody> wrapper.
+-->
+<html>
+<body>
+<table id="unrelated_0"><tr><td>filler</td></tr></table>
+<table id="unrelated_1"><tr><td>filler</td></tr></table>
+
+<strong>Version 25H2 (OS build 26200)</strong>
+<table id="historyTable_1">
+  <tr><th>Build</th><th>Availability date</th><th>Update type</th><th>Servicing option</th><th>KB article</th></tr>
+  <tr><td>26200.8500</td><td>2026-06-01</td><td>2026-06 C</td><td>General Availability Channel</td><td>KB5099001</td></tr>
+  <tr><td>26200.8900</td><td>2026-07-18</td><td>2026-07 OOB</td><td>General Availability Channel</td><td>KB5099002</td></tr>
+  <tr><td>26200.8875</td><td>2026-07-18</td><td>2026-07 D</td><td>General Availability Channel</td><td>KB5099003</td></tr>
+  <tr><td>26200.9000</td><td>2026-08-01</td><td>2026-08 B</td><td>General Availability Channel</td><td>KB5099004</td></tr>
+</table>
+
+<strong>Version 24H2 (OS build 26100)</strong>
+<table id="historyTable_2">
+  <tr><th>Build</th><th>Availability date</th><th>Update type</th><th>Servicing option</th><th>KB article</th></tr>
+  <tr><td>26100.4351</td><td>2025-01-01</td><td>2025-01 B</td><td>General Availability Channel</td><td>KB5088888</td></tr>
+</table>
+
+</body>
+</html>

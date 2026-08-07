@@ -1,4 +1,4 @@
-# Pester 5+ tests validating Get-LatestOSBuild's classification of the "Update type"
+﻿# Pester 5+ tests validating Get-LatestOSBuild's classification of the "Update type"
 # column scraped from the Microsoft release-health pages, following the fix for the
 # Atom feed's 410 Gone response (see fix/atom-feed-410-update-type).
 #

@@ -10,11 +10,15 @@
 #     metadata and via invocation - these fail at PowerShell's binding stage, before the
 #     function body runs, so no network call is possible by construction.
 #   - Seeds the module's own on-disk cache (Public\Get-LatestOSBuild.ps1's
-#     Get-CachedContent, keyed by SHA256 of "HtmlWeb.Load|<uri>") with a hand-built
-#     synthetic HTML fixture (CI\Fixtures\Win11-release-information.synthetic.html) and a
-#     fresh LastWriteTime, so the module's cache-freshness check is satisfied and the
-#     network-fetching scriptblock never runs. $env:LOCALAPPDATA is redirected to a throwaway
-#     temp directory for the duration of this file so the real cache is never touched.
+#     Get-CachedContent, keyed by SHA256 of "Invoke-WebRequest|Get|<uri>" - all fetches, HTML
+#     and non-HTML, go through Invoke-CachedWebRequestContent since the caching-update pass)
+#     with a hand-built synthetic HTML fixture
+#     (CI\Fixtures\Win11-release-information.synthetic.html) and a fresh LastWriteTime, so the
+#     module's cache-freshness check is satisfied and the network-fetching scriptblock never
+#     runs. $env:LOCALAPPDATA is redirected to a throwaway temp directory for the duration of
+#     this file so the real cache is never touched. Invoke-WebRequest is also mocked to throw -
+#     belt-and-suspenders against a future cache-key format drift silently turning this "offline"
+#     file into a live one instead of failing loudly.
 #     As independent proof no live call slipped through: the fixture's Build numbers
 #     (26200.9000, .8900, .8875, .8500) and the two-version set ("25H2", "24H2" only, no
 #     "24H1") cannot occur on the real Microsoft page, so a passing assertion on that exact
@@ -64,7 +68,15 @@ BeforeAll {
     }
 
     $Win11FixturePath = Join-Path $PSScriptRoot 'Fixtures\Win11-release-information.synthetic.html'
-    Set-FixtureCache -Key 'HtmlWeb.Load|https://docs.microsoft.com/en-us/windows/release-health/windows11-release-information' -FixturePath $Win11FixturePath | Out-Null
+    Set-FixtureCache -Key 'Invoke-WebRequest|Get|https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information' -FixturePath $Win11FixturePath | Out-Null
+
+    # No-network guard: if the seed key above ever drifts out of sync with the module's actual
+    # cache key, the fixture would simply miss and Get-CachedContent would fall through to a
+    # real fetch - turning this "offline" file into a live one, silently and still green. Fail
+    # loudly instead.
+    Mock -CommandName Invoke-WebRequest -ModuleName WindowsOSBuild -MockWith {
+        Throw "Get-LatestOSBuild.Hardening.Tests: an offline test attempted a live Invoke-WebRequest call to '$Uri' - the fixture cache seed key no longer matches the module's actual cache key."
+    }
 }
 
 AfterAll {

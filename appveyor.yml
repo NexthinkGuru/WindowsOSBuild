@@ -11,7 +11,7 @@ skip_commits:
     - "**/WindowsOSBuild.psd1"
 
 cache:
-  - '%USERPROFILE%\AppData\Local\WindowsOSBuild\Cache -> public\*.ps1, public\*.psm1'
+  - '%USERPROFILE%\AppData\Local\WindowsOSBuild\Cache -> Public\*.ps1, WindowsOSBuild.psm1'
 
 install:
 - ps: |

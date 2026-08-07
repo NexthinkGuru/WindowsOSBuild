@@ -103,6 +103,15 @@ This parameter is optional. Forces a fresh download of Microsoft source pages an
 
 This parameter is optional. Defines cache lifetime in hours. Alias: TTL. Default: 8. Range: 0.01 to 720.
 
+### Caching
+
+Responses from Microsoft source pages are cached locally under `%LOCALAPPDATA%\WindowsOSBuild\Cache`,
+to reduce repeated requests and avoid Microsoft CDN denial-of-service protection. Once a cached page
+is past its TTL, a revalidation request is attempted first where the source supports it (ETag /
+Last-Modified) - a "304 Not Modified" response restarts the TTL without a full re-download; otherwise
+a normal fetch follows. If a live fetch fails, cached data up to 30 days old is served instead (with a
+warning naming its age) rather than failing outright; beyond 30 days the fetch error is thrown as usual.
+
 ## Get-CurrentOSBuild Function
 
 Gets the currently installed OS Build release information. Supports Windows 10 and Windows Server 2016 onwards. Supports Hotpatch on Windows Server 2022 Azure Edition.

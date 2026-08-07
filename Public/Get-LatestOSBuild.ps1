@@ -43,6 +43,13 @@
             This parameter is optional. Forces fresh download from Microsoft sources and updates the cache.
         .PARAMETER CacheTTLHours
             This parameter is optional. Defines cache lifetime in hours. Alias: TTL. Default: 8. Range: 0.01 to 720.
+            Cache is stored under "$env:LOCALAPPDATA\WindowsOSBuild\Cache". Once past this TTL, a
+            revalidation request is attempted first where the source supports it (ETag/Last-Modified) -
+            a "304 Not Modified" restarts the TTL without a full re-download; otherwise a full fetch
+            follows. If a fetch fails, cached data up to 30 days old is served instead, with a warning
+            naming its age; older than that, the fetch error is thrown as usual.
+        .PARAMETER TTL
+            Alias for CacheTTLHours.
 
         .EXAMPLE
             Get-LatestOSBuild -OSName Win11 -OSVersion 25H2
@@ -77,6 +84,9 @@
         .EXAMPLE
             Get-LatestOSBuild -OSName Win11 -OSVersion 25H2 | ConvertTo-Json | Out-File .\Get-LatestOSBuild.json
             Save the json format to a file on the latest available OS build for Windows 11 Version 25H2.
+        .EXAMPLE
+            Get-LatestOSBuild -OSName Win11 -OSVersion 25H2 -RefreshCache
+            Force a fresh download from Microsoft sources, bypassing the cached copy, and update the cache.
 
         .NOTES
             Forked from 'Get-Windows10ReleaseInformation.ps1' created by Fredrik Wall.
@@ -143,10 +153,16 @@
     }
 
     # Local raw web cache to reduce repeated requests and avoid Microsoft CDN denial-of-service protection.
-    # Cache is stored in the original raw format (HTML/XML/text), not JSON or CLIXML.
+    # Cache is stored in the original raw format (HTML/XML/text), not JSON or CLIXML. A
+    # "<hash>.meta" sidecar next to a "<hash>.cache" file, when present, holds the ETag/
+    # Last-Modified validators from the last real fetch, enabling conditional GET revalidation
+    # once the entry is past TTL (learn.microsoft.com only - see CACHING-UPDATE.md).
     $CachePath = Join-Path $env:LOCALAPPDATA 'WindowsOSBuild\Cache'
     $CacheTTL = New-TimeSpan -Hours $CacheTTLHours
     $CacheEncoding = New-Object System.Text.UTF8Encoding($false, $true)
+    # Maximum age a stale cache entry will be served after a live fetch fails. Beyond this, the
+    # original fetch error is thrown instead of quietly answering with month(s)-old data.
+    $MaxStaleAge = New-TimeSpan -Days 30
 
     Function Get-OSBuildCacheFile {
         Param(
@@ -159,10 +175,95 @@
         }
 
         $SHA256 = [System.Security.Cryptography.SHA256]::Create()
-        $HashBytes = $SHA256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Key))
+        Try {
+            $HashBytes = $SHA256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Key))
+        }
+        Finally {
+            $SHA256.Dispose()
+        }
         $Hash = [BitConverter]::ToString($HashBytes).Replace('-', '').ToLowerInvariant()
 
         Return (Join-Path $CachePath "$Hash.cache")
+    }
+
+    Function Get-CacheMetadata {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Nested private helper, never exported - "Metadata" is already a singular mass noun (like "information"), not a plural form.')]
+        Param(
+            [Parameter(Mandatory = $true)]
+            [String]$MetaFile
+        )
+
+        If (-not (Test-Path $MetaFile)) {
+            Return $null
+        }
+
+        Try {
+            $Json = [System.IO.File]::ReadAllText($MetaFile, $CacheEncoding)
+            Return ($Json | ConvertFrom-Json -ErrorAction Stop)
+        }
+        Catch {
+            Write-Debug "Cache metadata could not be read and will be ignored: $MetaFile"
+            Return $null
+        }
+    }
+
+    Function Write-CacheMetadata {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Nested private helper, never exported - "Metadata" is already a singular mass noun (like "information"), not a plural form.')]
+        Param(
+            [Parameter(Mandatory = $true)]
+            [String]$MetaFile,
+
+            [String]$ETag,
+
+            [String]$LastModified
+        )
+
+        # No validators to persist (support.microsoft.com serves neither - see
+        # CACHING-UPDATE.md) - remove any stale sidecar rather than leave a mismatched one behind.
+        If ([String]::IsNullOrWhiteSpace($ETag) -and [String]::IsNullOrWhiteSpace($LastModified)) {
+            Remove-Item -Path $MetaFile -Force -ErrorAction SilentlyContinue
+            Return
+        }
+
+        Try {
+            $Json = [PSCustomObject]@{
+                ETag         = $ETag
+                LastModified = $LastModified
+            } | ConvertTo-Json -Compress
+
+            [System.IO.File]::WriteAllText($MetaFile, $Json, $CacheEncoding)
+        }
+        Catch {
+            Write-Debug "Cache metadata could not be written: $MetaFile"
+        }
+    }
+
+    Function Set-CachedContent {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Nested private helper, never exported - writes to the module''s own on-disk cache under %LOCALAPPDATA%, not a user-facing state change that would want -WhatIf/-Confirm.')]
+        Param(
+            [Parameter(Mandatory = $true)]
+            [String]$CacheFile,
+
+            [Parameter(Mandatory = $true)]
+            [String]$TempFile,
+
+            [Parameter(Mandatory = $true)]
+            [String]$MetaFile,
+
+            [Switch]$NoCache,
+
+            [Parameter(Mandatory = $true)]
+            $Result
+        )
+
+        If (-not $NoCache) {
+            Write-Verbose "Writing cache: $CacheFile"
+            [System.IO.File]::WriteAllText($TempFile, $Result.Content, $CacheEncoding)
+            Move-Item -Path $TempFile -Destination $CacheFile -Force
+            Write-CacheMetadata -MetaFile $MetaFile -ETag $Result.ETag -LastModified $Result.LastModified
+        }
+
+        Return $Result.Content
     }
 
     Function Get-CachedContent {
@@ -180,7 +281,10 @@
 
         $CacheFile   = Get-OSBuildCacheFile -Key $Key
         $CacheFolder = Split-Path -Path $CacheFile -Parent
-        $TempFile    = "$CacheFile.tmp"
+        $MetaFile    = "$CacheFile.meta"
+        # GUID-suffixed, not a deterministic "$CacheFile.tmp" - two processes refreshing the
+        # same key concurrently must not write to the same temp path.
+        $TempFile    = Join-Path $CacheFolder ([Guid]::NewGuid().ToString('N') + '.tmp')
 
         If (-not (Test-Path $CacheFolder)) {
             New-Item -Path $CacheFolder -ItemType Directory -Force | Out-Null
@@ -192,38 +296,74 @@
         ElseIf ($RefreshCache) {
             Write-Verbose "Refreshing cache: $Key"
         }
-        ElseIf ((Test-Path $CacheFile) -and (((Get-Date) - (Get-Item $CacheFile).LastWriteTime) -lt $CacheTTL)) {
-            $CachedContent = $null
+        Else {
+            $CacheExists = Test-Path $CacheFile
+            $CacheAge    = If ($CacheExists) { (Get-Date) - (Get-Item $CacheFile).LastWriteTime } Else { $null }
 
-            Try {
-                $CachedContent = [System.IO.File]::ReadAllText($CacheFile, $CacheEncoding)
-            }
-            Catch {
-                Write-Debug "Cached content could not be read and will be refreshed: $CacheFile"
-            }
+            If ($CacheExists -and $CacheAge -lt $CacheTTL) {
+                $CachedContent = $null
 
-            If (-not [String]::IsNullOrWhiteSpace($CachedContent)) {
-                Write-Verbose "Using cached content: $CacheFile"
-                Return $CachedContent
-            }
+                Try {
+                    $CachedContent = [System.IO.File]::ReadAllText($CacheFile, $CacheEncoding)
+                }
+                Catch {
+                    Write-Debug "Cached content could not be read and will be refreshed: $CacheFile"
+                }
 
-            Write-Debug "Cached content was empty or corrupt and will be refreshed: $CacheFile"
+                If (-not [String]::IsNullOrWhiteSpace($CachedContent)) {
+                    Write-Verbose "Using cached content: $CacheFile"
+                    Return $CachedContent
+                }
+
+                Write-Debug "Cached content was empty or corrupt and will be refreshed: $CacheFile"
+            }
+            ElseIf ($CacheExists) {
+                # Past TTL - try a conditional GET before paying for a full refetch. A missing
+                # sidecar (no ETag/Last-Modified were ever recorded, e.g. support.microsoft.com -
+                # see CACHING-UPDATE.md) means there's nothing to revalidate with, and this falls
+                # through to a normal full fetch below, exactly as before this cache existed.
+                $Meta = Get-CacheMetadata -MetaFile $MetaFile
+
+                If ($Meta -and (-not [String]::IsNullOrWhiteSpace($Meta.ETag) -or -not [String]::IsNullOrWhiteSpace($Meta.LastModified))) {
+                    Try {
+                        $RevalidationResult = & $ScriptBlock $Meta
+
+                        If ($RevalidationResult.NotModified) {
+                            $CachedContent = $null
+
+                            Try {
+                                $CachedContent = [System.IO.File]::ReadAllText($CacheFile, $CacheEncoding)
+                            }
+                            Catch {
+                                Write-Debug "Revalidated cache could not be read and will be refreshed: $CacheFile"
+                            }
+
+                            If (-not [String]::IsNullOrWhiteSpace($CachedContent)) {
+                                (Get-Item $CacheFile).LastWriteTime = Get-Date
+                                Write-Verbose "Cache revalidated (304 Not Modified), TTL restarted: $CacheFile"
+                                Return $CachedContent
+                            }
+                        }
+                        Else {
+                            Write-Verbose "Cache revalidation returned fresh content (200 OK): $CacheFile"
+                            Return (Set-CachedContent -CacheFile $CacheFile -TempFile $TempFile -MetaFile $MetaFile -NoCache:$NoCache -Result $RevalidationResult)
+                        }
+                    }
+                    Catch {
+                        Write-Debug "Revalidation request failed, falling back to a full fetch: $($_.Exception.Message)"
+                    }
+                }
+            }
         }
 
         Try {
-            $Content = [String](& $ScriptBlock)
+            $Result = & $ScriptBlock $null
 
-            If ([String]::IsNullOrWhiteSpace($Content)) {
+            If (-not $Result -or [String]::IsNullOrWhiteSpace($Result.Content)) {
                 Throw "Downloaded content was empty. Cache not updated."
             }
 
-            If (-not $NoCache) {
-                Write-Verbose "Writing cache: $CacheFile"
-                [System.IO.File]::WriteAllText($TempFile, $Content, $CacheEncoding)
-                Move-Item -Path $TempFile -Destination $CacheFile -Force
-            }
-
-            Return $Content
+            Return (Set-CachedContent -CacheFile $CacheFile -TempFile $TempFile -MetaFile $MetaFile -NoCache:$NoCache -Result $Result)
         }
         Catch {
             If (Test-Path $TempFile) {
@@ -232,18 +372,25 @@
 
             If (-not $NoCache -and (Test-Path $CacheFile)) {
                 Try {
-                    $CachedContent = [System.IO.File]::ReadAllText($CacheFile, $CacheEncoding)
+                    $StaleAge = (Get-Date) - (Get-Item $CacheFile).LastWriteTime
 
-                    If (-not [String]::IsNullOrWhiteSpace($CachedContent)) {
-                        Write-Verbose "Using stale cache after failure: $CacheFile"
-                        Return $CachedContent
+                    If ($StaleAge -gt $MaxStaleAge) {
+                        Write-Debug "Stale cache is older than the $([Math]::Round($MaxStaleAge.TotalDays))-day maximum and will not be served: $CacheFile"
+                    }
+                    Else {
+                        $CachedContent = [System.IO.File]::ReadAllText($CacheFile, $CacheEncoding)
+
+                        If (-not [String]::IsNullOrWhiteSpace($CachedContent)) {
+                            Write-Warning "Get-LatestOSBuild: Serving stale cached data ($([Math]::Round($StaleAge.TotalHours, 1)) hours old) after a fetch failure. Key: $Key"
+                            Return $CachedContent
+                        }
                     }
                 }
                 Catch {
                     Write-Debug "Stale cache could not be read after refresh failure: $CacheFile"
                 }
 
-                Write-Debug "Stale cache was empty or corrupt after refresh failure: $CacheFile"
+                Write-Debug "Stale cache was empty, corrupt, or too old after refresh failure: $CacheFile"
             }
 
             Throw
@@ -263,28 +410,57 @@
         )
 
         Return Get-CachedContent -Key "Invoke-WebRequest|$Method|$Uri" -NoCache:$NoCache -RefreshCache:$RefreshCache -ScriptBlock {
-            (Invoke-WebRequest -Uri $Uri -Method $Method -Headers $Headers -UseBasicParsing -ErrorAction Stop).Content
-        }
-    }
+            # Invoked twice per Get-CachedContent contract: with $Revalidate = a stored
+            # ETag/Last-Modified sidecar object (conditional GET, once past TTL) or $null (a
+            # normal full fetch). Always returns { NotModified, Content, ETag, LastModified }.
+            Param($Revalidate)
 
-    Function Invoke-CachedRestMethodContent {
-        Param(
-            [Parameter(Mandatory = $true)]
-            [String]$Uri,
-
-            [Switch]$NoCache,
-
-            [Switch]$RefreshCache
-        )
-
-        Return Get-CachedContent -Key "Invoke-RestMethod|$Uri" -NoCache:$NoCache -RefreshCache:$RefreshCache -ScriptBlock {
-            $Result = Invoke-RestMethod -Uri $Uri -Headers $Headers -UseBasicParsing -ErrorAction Stop
-
-            If ($null -ne $Result.Content) {
-                $Result.Content
+            $RequestHeaders = $Headers.Clone()
+            If ($Revalidate) {
+                If (-not [String]::IsNullOrWhiteSpace($Revalidate.ETag))         { $RequestHeaders['If-None-Match']     = $Revalidate.ETag }
+                If (-not [String]::IsNullOrWhiteSpace($Revalidate.LastModified)) { $RequestHeaders['If-Modified-Since'] = $Revalidate.LastModified }
             }
-            Else {
-                [String]$Result
+
+            # A 304 is not treated as success by Invoke-WebRequest on either PS edition (verified
+            # live in CACHING-UPDATE.md): PS7 needs -SkipHttpErrorCheck or it throws; WinPS 5.1
+            # throws a WebException regardless and is handled in the Catch below instead.
+            $UseSkipHttpErrorCheck = $Revalidate -and $PSVersionTable.PSVersion.Major -ge 7
+            $Response = $null
+
+            Try {
+                If ($UseSkipHttpErrorCheck) {
+                    $Response = Invoke-WebRequest -Uri $Uri -Method $Method -Headers $RequestHeaders -UseBasicParsing -SkipHttpErrorCheck -ErrorAction Stop
+                }
+                Else {
+                    $Response = Invoke-WebRequest -Uri $Uri -Method $Method -Headers $RequestHeaders -UseBasicParsing -ErrorAction Stop
+                }
+            }
+            Catch {
+                If ($Revalidate -and $_.Exception -is [System.Net.WebException] -and
+                    $_.Exception.Response -and
+                    $_.Exception.Response.StatusCode -eq [System.Net.HttpStatusCode]::NotModified) {
+                    Return [PSCustomObject]@{ NotModified = $true }
+                }
+                Throw
+            }
+
+            If ($UseSkipHttpErrorCheck) {
+                If ([int]$Response.StatusCode -eq 304) {
+                    Return [PSCustomObject]@{ NotModified = $true }
+                }
+                # -SkipHttpErrorCheck suppresses the throw for real errors too (4xx/5xx) - without
+                # this check an error page's body would be cached and returned as if it were the
+                # real page.
+                If ([int]$Response.StatusCode -ge 400) {
+                    Throw "Revalidation request to '$Uri' failed with status $([int]$Response.StatusCode)."
+                }
+            }
+
+            Return [PSCustomObject]@{
+                NotModified  = $false
+                Content      = $Response.Content
+                ETag         = [String]($Response.Headers['ETag'] | Select-Object -First 1)
+                LastModified = [String]($Response.Headers['Last-Modified'] | Select-Object -First 1)
             }
         }
     }
@@ -299,9 +475,13 @@
             [Switch]$RefreshCache
         )
 
-        $RawHtml = Get-CachedContent -Key "HtmlWeb.Load|$Uri" -NoCache:$NoCache -RefreshCache:$RefreshCache -ScriptBlock {
-            ((New-Object HtmlAgilityPack.HtmlWeb).Load($Uri)).DocumentNode.OuterHtml
-        }
+        # Routed through Invoke-CachedWebRequestContent (not HtmlAgilityPack's own HtmlWeb.Load)
+        # so these fetches carry the browser $Headers - HtmlWeb.Load cannot send custom request
+        # headers, so it was hitting Akamai with HtmlAgilityPack's default User-Agent instead of
+        # the CDN-blocking mitigation the rest of the module already uses (see CACHING-UPDATE.md).
+        # This also unifies the cache key with the standard-branch table fetch, which used to be
+        # stored twice under two different key prefixes for the same URL.
+        $RawHtml = Invoke-CachedWebRequestContent -Uri $Uri -NoCache:$NoCache -RefreshCache:$RefreshCache
 
         $HtmlDocument = New-Object HtmlAgilityPack.HtmlDocument
         $HtmlDocument.LoadHtml($RawHtml)
@@ -311,11 +491,14 @@
     # Define variables for OSName
     If (($OSName) -eq "Win11") {
         $OSBase = "Windows 11"
-        $URL = "https://docs.microsoft.com/en-us/windows/release-health/windows11-release-information"
+        # learn.microsoft.com directly, not the docs.microsoft.com alias (a permanent 301 to the
+        # same URL) - avoids a redundant redirect hop and keeps this on the same cache key as
+        # $HotpatchCalendarUrl, which already points at learn.microsoft.com for this same page.
+        $URL = "https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information"
     }
     ElseIf (($OSName) -eq "Win10" -or ($OSName) -eq "Server2016" -or ($OSName) -eq "Server2019" -or ($OSName) -eq "ServerSAC") {
         $OSBase = "Windows 10"
-        $URL = "https://docs.microsoft.com/en-us/windows/release-health/release-information"
+        $URL = "https://learn.microsoft.com/en-us/windows/release-health/release-information"
     }
     ElseIf ($OSName -eq "Win11HotPatch" -and $OSVersion -eq "24H2") {
         $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-on-windows-11-enterprise-version-24h2-c0906ee6-5e62-498f-bd5a-8f4966349f3c"
@@ -515,18 +698,14 @@
 
     # Obtain data from webpage
     Try {
-        If ($OSName -eq "Server2022" -or $OSName -eq "Server2025") {
+        # Server 2022, Server 2025, and all three Hotpatch variants parse $Webpage below, in the
+        # "Server 2022 and 2025..." update-history branch further down this function. The
+        # standard release-health branch ("All other OS", near the bottom of this function)
+        # parses $HTML instead, fetched separately via Invoke-CachedHtmlWebLoad - fetching
+        # $Webpage there too was dead work: a second network round-trip and cache entry for the
+        # same URL whose result was never read.
+        If ($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022" -or $OSName -eq "Server2025" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") {
             $Webpage = Invoke-CachedWebRequestContent -Uri $URL -NoCache:$NoCache -RefreshCache:$RefreshCache
-        }
-        # Supports Server 2022 Hotpatch
-        Else {
-            If ($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") {
-                $Webpage = Invoke-CachedWebRequestContent -Uri $URL -NoCache:$NoCache -RefreshCache:$RefreshCache
-            }
-            Else {
-                # All other OS
-                $Webpage = Invoke-CachedRestMethodContent -Uri $URL -NoCache:$NoCache -RefreshCache:$RefreshCache
-            }
         }
 
         # Hotpatch: the release-notes list omits the build number for plain "Baseline" rows and

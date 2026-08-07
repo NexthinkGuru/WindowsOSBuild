@@ -305,35 +305,35 @@
         $OSBase = "Windows 11"
         $URL = "https://docs.microsoft.com/en-us/windows/release-health/windows11-release-information"
         $TableNumber = 1
-        # Feed retired (410 Gone) - Preview/Out-of-band now derived from the Update type column instead.
-        $AtomFeedUrl = "N/A"
     }
     ElseIf (($OSName) -eq "Win10" -or ($OSName) -eq "Server2016" -or ($OSName) -eq "Server2019" -or ($OSName) -eq "ServerSAC") {
         $OSBase = "Windows 10"
         $URL = "https://docs.microsoft.com/en-us/windows/release-health/release-information"
         $TableNumber = 2
-        # Feed retired (410 Gone) - Preview/Out-of-band now derived from the Update type column instead.
-        $AtomFeedUrl = "N/A"
     }
     ElseIf ($OSName -eq "Win11HotPatch" -and $OSVersion -eq "24H2") {
         $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-on-windows-11-enterprise-version-24h2-c0906ee6-5e62-498f-bd5a-8f4966349f3c"
-        $AtomFeedUrl = "https://support.microsoft.com/en-us/feed/atom/4ec863cc-2ecd-e187-6cb3-b50c6545db92"
         $CategoryName = "Windows 11 Enterprise version 24H2"
         $HotpatchOSBuild = "26100"
+        # Release-health calendar table backfills Build/KB for "Baseline" rows, which don't carry a build number of their own.
+        $HotpatchCalendarUrl = "https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information"
+        $HotpatchCalendarPrefix = "HotpatchCalendar_Version24H2_"
     }
     ElseIf ($OSName -eq "Win11HotPatch" -and $OSVersion -eq "25H2") {
         $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-on-windows-11-enterprise-version-25h2-0bbaa1c7-5070-41ca-a7c9-4ead79602dbf"
-        $AtomFeedUrl = "https://support.microsoft.com/en-us/feed/atom/4ec863cc-2ecd-e187-6cb3-b50c6545db92"
         $CategoryName = "Windows 11 Enterprise version 25H2"
         $HotpatchOSBuild = "26200"
+        $HotpatchCalendarUrl = "https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information"
+        $HotpatchCalendarPrefix = "HotpatchCalendar_Version25H2_"
     }
     ElseIf ($OSName -eq "Server2022" -or $OSName -eq "Server2022Hotpatch") {
         # Disabled automatic detection of hotfix as it is not a reliable method of guaranteeing devices are applying hotpatch updates, non-hotpatch updates can still be applied.
         # $HotpatchOS = Get-HotFix -Id KB5003508 -ErrorAction SilentlyContinue
         if ($OSName -eq "Server2022Hotpatch") {
             $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-in-azure-automanage-for-windows-server-2022-4e234525-5bd5-4171-9886-b475dabe0ce8"
-            $AtomFeedUrl = "https://support.microsoft.com/en-us/feed/atom/2d67e9fb-2bd2-6742-08ee-628da707657f"
             $CategoryName = "Release notes for Hotpatch in Azure Automanage for Windows Server 2022"
+            $HotpatchCalendarUrl = "https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info"
+            $HotpatchCalendarPrefix = "HotpatchCalendar_WindowsServer2022_"
         }
         Else {
             $URL = "https://support.microsoft.com/en-us/topic/windows-server-2022-update-history-e1caa597-00c5-4ab9-9f3e-8212fe80b2ee"
@@ -345,8 +345,9 @@
         # $HotpatchOS = Get-HotFix -Id KB5003508 -ErrorAction SilentlyContinue
         if ($OSName -eq "Server2025Hotpatch") {
             $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-on-windows-server-2025-datacenter-azure-edition-c548437e-8c7a-4e27-99f4-e8746f97f8fa"
-            $AtomFeedUrl = "https://support.microsoft.com/en-us/feed/atom/c7b7e227-e17e-8633-fd90-9d28fb739cc5"
             $CategoryName = "Release notes for Hotpatch on Windows Server 2025 Datacenter Azure Edition"
+            $HotpatchCalendarUrl = "https://learn.microsoft.com/en-us/windows/release-health/windows-server-release-info"
+            $HotpatchCalendarPrefix = "HotpatchCalendar_WindowsServer2025_"
         }
         Else {
             $URL = "https://support.microsoft.com/en-us/topic/windows-server-2025-update-history-10f58da7-e57b-4a9d-9c16-9f1dcd72d7d7"
@@ -371,18 +372,33 @@
         $OSVersion = "24H2"
     }
 
-    # Function used for to convert raw array from support URL to a parsed array (currently used only for Server 2022)
+    # Function used for to convert raw array from support URL to a parsed array (Server 2022/2025 and Hotpatch)
     Function Convert-ParsedArray {
-        Param($Array)
+        Param(
+            $Array,
+
+            # When a title lists two builds ("OS Builds 26200.x and 26100.x"), prefer the one
+            # starting with this prefix (e.g. the Hotpatch OS build for the requested OSVersion).
+            [String]$PreferredBuildPrefix
+        )
 
         $ArrayList = New-Object System.Collections.ArrayList
         ForEach ($item in $Array) {
-            $Match = [regex]::Match($item.Title, "Build (\d+\.\d+)")
+            # Handles both "Build X.Y" and the plural "Builds X.Y and Z.W" seen on Hotpatch pages.
+            $Match = [regex]::Match($item.Title, "Builds?\s+(\d{4,5}\.\d+)(?:\s+and\s+(\d{4,5}\.\d+))?")
+            $OSBuild = $null
             If ($Match.Success) {
-                $OSBuild = [System.Version]::new($Match.Groups[1].Value)
-            }
-            Else {
-                $OSBuild = $null
+                # @() forces this to stay an array even when only Group 1 matched - otherwise a
+                # single-match pipeline collapses to a bare string and [0] indexes its characters.
+                $Candidates = @(@($Match.Groups[1].Value, $Match.Groups[2].Value) | Where-Object { $_ })
+                $Chosen = $null
+                If ($PreferredBuildPrefix) {
+                    $Chosen = $Candidates | Where-Object { $_ -like "$PreferredBuildPrefix.*" } | Select-Object -First 1
+                }
+                If (-not $Chosen) {
+                    $Chosen = $Candidates[0]
+                }
+                $OSBuild = [System.Version]::new($Chosen)
             }
 
             [Void]$ArrayList.Add([PSCustomObject]@{
@@ -470,40 +486,38 @@
                 # All other OS
                 $Webpage = Invoke-CachedRestMethodContent -Uri $URL -NoCache:$NoCache -RefreshCache:$RefreshCache
             }
+        }
 
-            # Fetch the Atom feed content, used to obtain preview and out-of-band data
-            If ($AtomFeedUrl -ne "N/A") {
-                $feedContent = Invoke-CachedWebRequestContent -Uri $AtomFeedUrl -Method Get -NoCache:$NoCache -RefreshCache:$RefreshCache
+        # Hotpatch: the release-notes list omits the build number for plain "Baseline" rows and
+        # for bare "Security Update" rows with no build/date in the title - the Atom feed used to
+        # fill that gap and now returns 410 Gone. The release-health hotpatch calendar table (same
+        # page family as the standard OS tables, keyed by Availability date) is a same-site
+        # replacement. It never lists out-of-band releases - those already carry KB and build
+        # inline in their own release-notes title, so they don't need this lookup.
+        $HotpatchCalendarLookup = @{}
+        If ($HotpatchCalendarUrl) {
+            $CalendarHtml = Invoke-CachedHtmlWebLoad -Uri $HotpatchCalendarUrl -NoCache:$NoCache -RefreshCache:$RefreshCache
+            $CalendarTables = @($CalendarHtml.DocumentNode.SelectNodes("//table[starts-with(@id,'$HotpatchCalendarPrefix')]"))
 
-                # Use regular expressions to extract entries
-                $pattern = '<entry>\s*<id>(.*?)<\/id>\s*<title\s+type="text">(.*?)<\/title>\s*<published>(.*?)<\/published>\s*<updated>(.*?)<\/updated>\s*<link\s+rel="alternate"\s+href="(.*?)"\s*\/>\s*<content\s+type="text">(.*?)<\/content>\s*<\/entry>'
-                $AtomMatches = [regex]::Matches($feedContent, $pattern)
+            ForEach ($CalendarTable in $CalendarTables) {
+                ForEach ($Row in @($CalendarTable.Descendants("tr"))) {
+                    $Cells = @($Row.Descendants("td"))
+                    If ($Cells.Count -lt 6) {
+                        Continue
+                    }
 
-                If ($AtomMatches.Count -eq 0) {
-                    Throw "Get-LatestOSBuild: No <entry> elements found in the atom feed."
-                }
-                Else {
-                    # Initialize a list to store filtered feed entries
-                    $feedEntries = New-Object System.Collections.Generic.List[PSObject]
+                    $RowDate      = ("" + $Cells[3].InnerText).Trim()
+                    $RowBuild     = ("" + $Cells[4].InnerText).Trim()
+                    $RowKBArticle = $Cells[5].SelectSingleNode(".//a")
 
-                    # Iterate over matched entries
-                    ForEach ($AtomMatch in $AtomMatches) {
-                        $title     = $AtomMatch.Groups[2].Value
-                        $published = $AtomMatch.Groups[3].Value
-                        $link      = $AtomMatch.Groups[5].Value
+                    # Future months are pre-listed with blank Availability date/Build/KB cells - skip them.
+                    If ([String]::IsNullOrWhiteSpace($RowDate) -or [String]::IsNullOrWhiteSpace($RowBuild)) {
+                        Continue
+                    }
 
-                        # Filter out entries that do not contain "OS" in the title
-                        If (($title -like '*(OS*') -or ($title -like '*Security Update for*')) {
-                            # Create a hashtable for the entry
-                            $feedEntry = @{
-                                Title     = $title
-                                Published = $published
-                                Link      = $link
-                            }
-
-                            # Add the entry to the list
-                            $feedEntries.Add([PSCustomObject]$feedEntry)
-                        }
+                    $HotpatchCalendarLookup[$RowDate] = [PSCustomObject]@{
+                        Build = $RowBuild
+                        KB    = If ($RowKBArticle) { $RowKBArticle.InnerText.Trim() } Else { "" }
                     }
                 }
             }
@@ -538,103 +552,62 @@
             Else {
                 $ServicingBaseURL = $URL
             }
-            # Excludes security updates from the list which are not updates that change the build e.g KB5061096—Security Update for Windows PowerShell
-            $UniqueList =  (Convert-ParsedArray -Array $VersionDataRaw) | Sort-Object OSBuild -Descending
+            $UniqueList =  (Convert-ParsedArray -Array $VersionDataRaw -PreferredBuildPrefix $HotpatchOSBuild) | Sort-Object OSBuild -Descending
             ForEach ($Update in $UniqueList) {
                 $ResultObject = [Ordered] @{}
-                # Support for Hotpatch
-                If ($null -eq $Update.OSBuild.Major) {
-                    If ($OSName -eq "Win11Hotpatch") {
-                        $ResultObject["Version"] = "Version $OSVersion (OS build $HotpatchOSBuild)"
-                    }
-                    If ($OSName -eq "Server2022Hotpatch") {
-                        $ResultObject["Version"] = "Version $OSVersion (OS build 20348)"
-                    }
-                    If ($OSName -eq "Server2025Hotpatch") {
-                        $ResultObject["Version"] = "Version $OSVersion (OS build 26100)"
-                    }
+
+                # Availability date - every entry carries a leading date in its title except the rare
+                # bare "KB#####[:—]Security Update..." rows, which have neither a date nor a build.
+                $GetDate = [regex]::Match($Update.Update,"(Jan(uary)?|Feb(ruary)?|Mar(ch)?|Apr(il)?|May|Jun(e)?|Jul(y)?|Aug(ust)?|Sep(tember)?|Oct(ober)?|Nov(ember)?|Dec(ember)?)\s+\d{1,2},\s+\d{4}").Value
+                If ($GetDate) {
+                    # Single-digit days ("December 9, 2025") need 'MMMM d, yyyy' - 'dd' requires two digits.
+                    # [string[]] must be explicit: an untyped array literal here binds to the single-format
+                    # ParseExact overload instead (PowerShell overload resolution), which then fails outright.
+                    $DateFormats = [string[]]@('MMMM dd, yyyy', 'MMMM d, yyyy')
+                    $ConvertToDate = [Datetime]::ParseExact(
+                        $GetDate,
+                        $DateFormats,
+                        [Globalization.CultureInfo]::CreateSpecificCulture('en-US'),
+                        [Globalization.DateTimeStyles]::None
+                    )
+                    $ResultObject["Availability date"] = Get-Date($ConvertToDate) -Format 'yyyy-MM-dd'
+                }
+                Else {
+                    $ResultObject["Availability date"] = "0000-00-00"
+                }
+
+                # Support for Hotpatch - "Baseline" rows and bare "Security Update" rows carry no
+                # build number of their own; look one up in the release-health hotpatch calendar
+                # (keyed by Availability date) instead of the dead Atom feed.
+                $CalendarMatch = $null
+                If ($null -eq $Update.OSBuild -and $ResultObject["Availability date"] -ne "0000-00-00") {
+                    $CalendarMatch = $HotpatchCalendarLookup[$ResultObject["Availability date"]]
+                }
+
+                If ($null -ne $Update.OSBuild) {
+                    $ResultObject["Build"] = [String]$Update.OSBuild
+                }
+                ElseIf ($CalendarMatch) {
+                    $ResultObject["Build"] = $CalendarMatch.Build
+                }
+                ElseIf ($Update.Update -match 'Security Update') {
+                    $ResultObject["Build"] = "Security Update"
+                }
+                Else {
+                    $ResultObject["Build"] = "Unknown"
+                }
+
+                If ($OSName -eq "Win11Hotpatch") {
+                    $ResultObject["Version"] = "Version $OSVersion (OS build $HotpatchOSBuild)"
+                }
+                ElseIf ($OSName -eq "Server2022Hotpatch") {
+                    $ResultObject["Version"] = "Version $OSVersion (OS build 20348)"
+                }
+                ElseIf ($OSName -eq "Server2025Hotpatch") {
+                    $ResultObject["Version"] = "Version $OSVersion (OS build 26100)"
                 }
                 Else {
                     $ResultObject["Version"] = "Version $OSVersion (OS build $($Update.OSBuild.Major))"
-                }
-                # Support for Hotpatch - As we are performing matching based on date, this accounts for erroneous spaces in the date.
-                If ($null -eq $Update.OSBuild) {
-                    $updateDate = ($Update.Update -replace '^([A-Za-z]+\s\d{1,2},\s\d{4}).*', '$1').Trim()
-
-                    # Derive expected build prefix from Version string
-                    $ExpectedBuildPrefix = ""
-
-                    If ($ResultObject["Version"] -match 'OS build\s+(\d+)') {
-                        $ExpectedBuildPrefix = $Matches[1]
-                    }
-
-                    # Find the correct title entry
-                    $SourceOSBuild = $null
-
-                    If (-not [String]::IsNullOrWhiteSpace($Update.KB)) {
-                        $SourceOSBuild = $feedEntries.Title |
-                            Where-Object {
-                                $_ -match [regex]::Escape($Update.KB) -and
-                                ($ExpectedBuildPrefix -eq "" -or
-                                    $_ -match "\b$([regex]::Escape($ExpectedBuildPrefix))\.\d+\b")
-                            } |
-                            Select-Object -First 1
-                    }
-
-                    If ([String]::IsNullOrWhiteSpace($SourceOSBuild)) {
-                        $SourceOSBuild = $feedEntries.Title |
-                            Where-Object {
-                                $_ -like "*$updateDate*" -and
-                                ($ExpectedBuildPrefix -eq "" -or
-                                    $_ -match "\b$([regex]::Escape($ExpectedBuildPrefix))\.\d+\b")
-                            } |
-                            Select-Object -First 1
-                    }
-
-                    # Extract build
-                    If ($ExpectedBuildPrefix -and -not [String]::IsNullOrWhiteSpace($SourceOSBuild)) {
-                        $BuildMatch = [regex]::Match($SourceOSBuild, "\b$ExpectedBuildPrefix\.\d+\b")
-
-                        If ($BuildMatch.Success) {
-                            $ResultObject["Build"] = $BuildMatch.Value
-                        }
-                        Else {
-                            $ResultObject["Build"] = "Unknown"
-                        }
-                    }
-                    Else {
-                        $ResultObject["Build"] = "Unknown"
-                    }
-                }
-                Else {
-                    $ResultObject["Build"] = [String]$Update.OSBuild
-}
-                # Exclude date calculation for updates that don't have dates published in the title
-                If ($Update -notlike "*Security Update*") {
-                    $GetDate = [regex]::Match($Update.Update,"(Jan(uary)?|Feb(ruary)?|Mar(ch)?|Apr(il)?|May|Jun(e)?|Jul(y)?|Aug(ust)?|Sep(tember)?|Oct(ober)?|Nov(ember)?|Dec(ember)?)\s+\d{1,2},\s+\d{4}").Value
-                    Try {
-                        $ConvertToDate = [Datetime]::ParseExact($GetDate, 'MMMM dd, yyyy', [Globalization.CultureInfo]::CreateSpecificCulture('en-US'))
-                    }
-                    Catch {
-                        $ConvertToDate = [Datetime]::ParseExact($GetDate, 'MMMM d, yyyy', [Globalization.CultureInfo]::CreateSpecificCulture('en-US'))
-                    }
-                    $FormatDate =  Get-Date($ConvertToDate) -Format 'yyyy-MM-dd'
-                    $ResultObject["Availability date"] = $FormatDate
-                }
-                Else {
-                    # Extract KB ID from title - Security Updates
-                    $KBID = [regex]::Match($Update.Update, 'KB\d{7}').Value
-                    $MatchedEntry = $feedEntries | Where-Object { $_.Title -match $KBID }
-
-                    If ($MatchedEntry) {
-                        $PublishedDate = Get-Date($MatchedEntry.Published) -Format 'yyyy-MM-dd'
-                        $ResultObject["Availability date"] = $PublishedDate
-                    }
-                    Else {
-                        #Write-Warning "No matching feed entry for: $KBID"
-                        $ResultObject["Availability date"] = "0000-00-00"
-                    }
-                    $ResultObject["Build"] = "Security Update"
                 }
 
                 If ($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") {
@@ -666,63 +639,20 @@
                     $ResultObject["Out-of-band"] = "False"
                 }
                 $ResultObject["Servicing option"] = "LTSC"
-                If (($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") -and ($ResultObject.Hotpatch -eq "False") -and ($ResultObject.Build -ne "Security Update")) {
-                    If (-not [String]::IsNullOrWhiteSpace($SourceOSBuild)) {
-                        $ResultObject["KB source article"] =
-                            ([regex]::Match($SourceOSBuild, 'KB\s?\d{6,7}').Value) -replace '\s', ''
-                    }
-                    Else {
-                        $ResultObject["KB source article"] = ""
-                    }
-                    $ResultObject["KB article"] = (
-                        @(
-                            $Update.KB
-                            $ResultObject.'KB source article'
-                        ) |
-                            Where-Object {
-                                -not [String]::IsNullOrWhiteSpace($_)
-                            } |
-                            Select-Object -Unique
-                    ) -join ' / '
-                }
-                Else {
-                    $ResultObject["KB article"] = $Update.KB
-                }
-                If (($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") -and ($ResultObject.Hotpatch -eq "False")) {
-                    $ResultObject["KB URL"] = $Update.InfoURL
-                    $KBSourceEntry = $feedEntries |
-                        Where-Object {
-                            $_.Title -match [regex]::Escape(
-                                $ResultObject.'KB source article'
-                            )
-                        } |
-                        Select-Object -First 1
 
-                    If ($KBSourceEntry) {
-                        $ResultObject["KB source URL"] = $KBSourceEntry.Link
-                    }
-                    Else {
-                        $ResultObject["KB source URL"] = "N/A"
-                    }
-                }
-                Else {
-                    $ResultObject["KB URL"] = $Update.InfoURL
-                }
+                $KBArticle = If (-not [String]::IsNullOrWhiteSpace($Update.KB)) { $Update.KB } ElseIf ($CalendarMatch) { $CalendarMatch.KB } Else { "" }
+                $ResultObject["KB article"] = $KBArticle
+                $ResultObject["KB URL"] = $Update.InfoURL
+
                 If (($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") -and ($ResultObject.Hotpatch -eq "True")) {
                     $ResultObject["Catalog URL"] = "N/A"
                 }
                 Else {
-                    $CatalogKB = $Update.KB
-
-                    If ([String]::IsNullOrWhiteSpace($CatalogKB)) {
-                        $CatalogKB = $ResultObject.'KB source article'
-                    }
-
-                    If ([String]::IsNullOrWhiteSpace($CatalogKB)) {
+                    If ([String]::IsNullOrWhiteSpace($KBArticle)) {
                         $ResultObject["Catalog URL"] = "N/A"
                     }
                     Else {
-                        $ResultObject["Catalog URL"] = "https://www.catalog.update.microsoft.com/Search.aspx?q=$CatalogKB"
+                        $ResultObject["Catalog URL"] = "https://www.catalog.update.microsoft.com/Search.aspx?q=$KBArticle"
                     }
                 }
                 # Cast hash table to a PSCustomObject

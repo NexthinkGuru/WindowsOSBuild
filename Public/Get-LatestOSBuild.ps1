@@ -305,13 +305,15 @@
         $OSBase = "Windows 11"
         $URL = "https://docs.microsoft.com/en-us/windows/release-health/windows11-release-information"
         $TableNumber = 1
-        $AtomFeedUrl = "https://support.microsoft.com/en-us/feed/atom/4ec863cc-2ecd-e187-6cb3-b50c6545db92"
+        # Feed retired (410 Gone) - Preview/Out-of-band now derived from the Update type column instead.
+        $AtomFeedUrl = "N/A"
     }
     ElseIf (($OSName) -eq "Win10" -or ($OSName) -eq "Server2016" -or ($OSName) -eq "Server2019" -or ($OSName) -eq "ServerSAC") {
         $OSBase = "Windows 10"
         $URL = "https://docs.microsoft.com/en-us/windows/release-health/release-information"
         $TableNumber = 2
-        $AtomFeedUrl = "https://support.microsoft.com/en-us/feed/atom/6ae59d69-36fc-8e4d-23dd-631d98bf74a9"
+        # Feed retired (410 Gone) - Preview/Out-of-band now derived from the Update type column instead.
+        $AtomFeedUrl = "N/A"
     }
     ElseIf ($OSName -eq "Win11HotPatch" -and $OSVersion -eq "24H2") {
         $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-on-windows-11-enterprise-version-24h2-c0906ee6-5e62-498f-bd5a-8f4966349f3c"
@@ -864,23 +866,19 @@
                         $ResultObject["KB URL"] = $KBURL
                         $ResultObject["Catalog URL"] =  "https://www.catalog.update.microsoft.com/Search.aspx?q=" + $ResultObject.'KB article'
                         If ($KBURL -ne " https://support.microsoft.com//en-us/help") {
-                            If ([string]::IsNullOrEmpty($feedEntries)) {
-                                $ResultObject["Preview"] = "Unknown"
-                                $ResultObject["Out-of-band"] = "Unknown"
-                            }
-
-                            $Item = $feedEntries | Where-Object -Property Title -match $ResultObject."KB article"
-                            If (($Item.Title -match ($ResultObject."KB article")) -and ($Item.Title -match 'Preview')) {
-                                $ResultObject["Preview"] = "True"
-                            }
-                            Else {
-                                $ResultObject["Preview"] = "False"
-                            }
-                            If (($Item.Title -match ($ResultObject."KB article")) -and ($Item.Title -match 'Out-of-band')) {
-                                $ResultObject["Out-of-band"] = "True"
-                            }
-                            Else {
-                                $ResultObject["Out-of-band"] = "False"
+                            # "<year>-<month> <letter>", e.g. "2026-07 D". Letter = week of month per
+                            # Microsoft's documented convention: B = 2nd week (Patch Tuesday/security),
+                            # C/D = later optional non-security, OOB = out-of-band. Match the letter only -
+                            # the date prefix is unreliable ("2025-11 D" has availability date 2025-12-01).
+                            $UpdateType = [string]$ResultObject['Update type']
+                            switch -Regex ($UpdateType) {
+                                '\bOOB\b' { $ResultObject['Preview'] = 'False'; $ResultObject['Out-of-band'] = 'True';  break }
+                                '\b[CD]\b' { $ResultObject['Preview'] = 'True';  $ResultObject['Out-of-band'] = 'False'; break }
+                                '\bB\b'   { $ResultObject['Preview'] = 'False'; $ResultObject['Out-of-band'] = 'False'; break }
+                                default   {
+                                    $ResultObject['Preview']     = 'Unknown'
+                                    $ResultObject['Out-of-band'] = 'Unknown'
+                                }
                             }
                         }
                     }
@@ -893,7 +891,7 @@
                     }
                 }
                 # Cast hash table to a PSCustomObject
-                [PSCustomObject]$ResultObject | Select-Object -Property 'Version', 'Build', 'Availability date','Preview', 'Out-of-band', 'Servicing option', 'KB article', 'KB URL', 'Catalog URL'
+                [PSCustomObject]$ResultObject | Select-Object -Property 'Version', 'Build', 'Availability date', 'Update type', 'Preview', 'Out-of-band', 'Servicing option', 'KB article', 'KB URL', 'Catalog URL'
             }
         )
     }

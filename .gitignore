@@ -1,1 +1,7 @@
 /TestArtifacts/
+
+# Local planning/process docs for this fix session - not part of the public repo
+/AGENT-RUNBOOK.md
+/WINDOWS-PREP.md
+/WindowsOSBuild-Fix-Plan.md
+/.agent/

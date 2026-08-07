@@ -14,8 +14,8 @@
             Show detailed information for the installed OS Build.
     #>
 
+    [CmdletBinding()]
     Param(
-        [CmdletBinding()]
         [Parameter(Mandatory = $false)]
         [Switch]$Detailed
     )

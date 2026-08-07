@@ -54,7 +54,7 @@ This parameter is optional. OS name you want to check. Default value is Win10. S
 
   - OSVersion
 
-This parameter is mandatory. OS version number you want to check. Supported accepted values:
+This parameter is mandatory. OS version number you want to check. Must be shaped like a 4-digit version (e.g. `1607`) or 2-digit-H-digit (e.g. `24H2`); other input is rejected immediately. Supported accepted values:
 
 | Windows Client OS                          | Version                                                                                                                 |
 | :----------------------------------------- | :-----------------------------------------------------------------------------------------------------------------------|
@@ -69,7 +69,7 @@ This parameter is mandatory. OS version number you want to check. Supported acce
 
   - LatestReleases
 
-This parameter is optional. Returns last x releases (where x is the number of releases you want to display). Default value is 1.
+This parameter is optional. Returns last x releases (where x is the number of releases you want to display). Must be a whole number of 1 or greater. Default value is 1.
 
   - BuildOnly
 

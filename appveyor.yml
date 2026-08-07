@@ -7,7 +7,7 @@ skip_commits:
     - "**/*.md"
     - "**/*.png"
     - "**/*LICENCE"
-    - "CI/WindowsOSBuild.Tests.ps1"
+    - "CI/WindowOSBuild.Tests.ps1"
     - "**/WindowsOSBuild.psd1"
 
 cache:
@@ -17,9 +17,11 @@ install:
 - ps: |
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       Install-Module Pester -RequiredVersion 5.7.1 -Force
+      Install-Module PSScriptAnalyzer -Force -SkipPublisherCheck
 - pwsh: |
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       Install-Module Pester -RequiredVersion 5.7.1 -Force
+      Install-Module PSScriptAnalyzer -Force -SkipPublisherCheck
 
 build: off
 
@@ -43,6 +45,11 @@ before_test:
 
 test_script:
 - ps: |
+      $AnalyzerResults = Invoke-ScriptAnalyzer -Path "C:\projects\windowsosbuild" -Recurse -Severity Warning
+      If ($AnalyzerResults) {
+          $AnalyzerResults | Format-Table -AutoSize
+          throw "$(@($AnalyzerResults).Count) PSScriptAnalyzer warning(s) found."
+      }
       Import-Module -Name "C:\projects\windowsosbuild"
       $testResultsFile = ".\TestsResults_PS.xml"
       $ResultsPS = Invoke-Pester -OutputFormat NUnitXml -OutputFile $testResultsFile -Show All -PassThru
@@ -51,6 +58,11 @@ test_script:
           throw "$($ResultsPS.FailedCount) tests failed."
       }
 - pwsh: |
+      $AnalyzerResults = Invoke-ScriptAnalyzer -Path "C:\projects\windowsosbuild" -Recurse -Severity Warning
+      If ($AnalyzerResults) {
+          $AnalyzerResults | Format-Table -AutoSize
+          throw "$(@($AnalyzerResults).Count) PSScriptAnalyzer warning(s) found."
+      }
       Import-Module -Name "C:\projects\windowsosbuild"
       $testResultsFile = ".\TestsResults_PWSH.xml"
       $ResultsPWSH = Invoke-Pester -OutputFormat NUnitXml -OutputFile $testResultsFile -Show All -PassThru

@@ -12,7 +12,10 @@
             Windows Client OS Names                    - Win10, Win11, Win11Hotpatch.
             Windows Server OS Names                    - Server2016, Server2019, Server2022, Server2022Hotpatch, Server2025, Server2025Hotpatch, Server Semi-annual = ServerSAC.
         .PARAMETER OSVersion
-            This parameter is mandatory. OS version number you want to check. Accepted values:
+            This parameter is mandatory. OS version number you want to check. Must be shaped like a 4-digit
+            version (e.g. 1607) or 2-digit-H-digit (e.g. 24H2); malformed input is rejected before any network
+            request. A well-formed version that doesn't exist on the source page (e.g. 24H1) still fails, but
+            only after the page is fetched - the error lists the versions actually found there. Accepted values:
 
             Windows Client OS Versions:
             CB/CBB/SAC (Semi-Annual Channel)           - 1507, 1511, 1607, 1703, 1709, 1803, 1809, 1903, 1909, 2004, 20H2, 21H2, 22H2, 23H2, 24H2, 25H2, 26H1.
@@ -23,7 +26,7 @@
             SAC (Semi-Annual Channel)                  - 1709, 1803, 1809, 1903, 1909, 2004, 20H2.
             LTSB/LTSC                                  - 2016 = 1607, 2019 = 1809, 2022 = 21H2, 2025 = 24H2.
         .PARAMETER LatestReleases
-            This parameter is optional. Returns last x releases (where x is the number of releases you want to display). Default value is 1.
+            This parameter is optional. Returns last x releases (where x is the number of releases you want to display). Must be a whole number of 1 or greater. Default value is 1.
         .PARAMETER BuildOnly
             This parameter is optional. Returns full build number/s only.
         .PARAMETER ExcludePreview
@@ -85,10 +88,15 @@
     [CmdletBinding()]
     Param(
         [Parameter(Mandatory = $true)]
+        # Well-formed shapes only ("1607", "24H2"). Does not (and cannot) validate that the
+        # version actually exists - that requires the live page and is reported at lookup
+        # time with the list of versions actually found there.
+        [ValidatePattern('^(?:\d{4}|\d{2}H\d)$')]
         [String]$OSVersion,
 
         [Parameter(Mandatory = $false)]
-        [String]$LatestReleases = 1,
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$LatestReleases = 1,
 
         [Parameter(Mandatory = $false)]
         [ValidateSet('Win10','Win11','Win11Hotpatch','Server2016','Server2019','Server2022','Server2022Hotpatch','Server2025','Server2025Hotpatch','ServerSAC')]
@@ -304,12 +312,10 @@
     If (($OSName) -eq "Win11") {
         $OSBase = "Windows 11"
         $URL = "https://docs.microsoft.com/en-us/windows/release-health/windows11-release-information"
-        $TableNumber = 1
     }
     ElseIf (($OSName) -eq "Win10" -or ($OSName) -eq "Server2016" -or ($OSName) -eq "Server2019" -or ($OSName) -eq "ServerSAC") {
         $OSBase = "Windows 10"
         $URL = "https://docs.microsoft.com/en-us/windows/release-health/release-information"
-        $TableNumber = 2
     }
     ElseIf ($OSName -eq "Win11HotPatch" -and $OSVersion -eq "24H2") {
         $URL = "https://support.microsoft.com/en-us/topic/release-notes-for-hotpatch-on-windows-11-enterprise-version-24h2-c0906ee6-5e62-498f-bd5a-8f4966349f3c"
@@ -325,6 +331,11 @@
         $HotpatchOSBuild = "26200"
         $HotpatchCalendarUrl = "https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information"
         $HotpatchCalendarPrefix = "HotpatchCalendar_Version25H2_"
+    }
+    ElseIf ($OSName -eq "Win11HotPatch") {
+        # OSName was valid; OSVersion was not. Name the version, not the OS - falling through
+        # to the generic "Unsupported Operating System" message below would be misleading.
+        Throw "Get-LatestOSBuild: OS version '$OSVersion' is not supported for OS Name Win11Hotpatch. Versions available: 24H2, 25H2"
     }
     ElseIf ($OSName -eq "Server2022" -or $OSName -eq "Server2022Hotpatch") {
         # Disabled automatic detection of hotfix as it is not a reliable method of guaranteeing devices are applying hotpatch updates, non-hotpatch updates can still be applied.
@@ -359,17 +370,18 @@
     }
 
     # Enforce OSVersion for LTSC Server OSName to prevent incorrect OSVersion input
-    If ($OSName -eq "Server2016") {
-        $OSVersion = "1607"
+    $EnforcedOSVersion = Switch ($OSName) {
+        "Server2016" { "1607" }
+        "Server2019" { "1809" }
+        { $_ -in "Server2022", "Server2022Hotpatch" } { "21H2" }
+        { $_ -in "Server2025", "Server2025Hotpatch" } { "24H2" }
+        Default { $null }
     }
-    ElseIf ($OSName -eq "Server2019") {
-        $OSVersion = "1809"
-    }
-    ElseIf ($OSName -eq "Server2022" -or $OSName -eq "Server2022Hotpatch") {
-        $OSVersion = "21H2"
-    }
-    ElseIf ($OSName -eq "Server2025" -or $OSName -eq "Server2025Hotpatch") {
-        $OSVersion = "24H2"
+    If ($null -ne $EnforcedOSVersion) {
+        If ($OSVersion -ne $EnforcedOSVersion) {
+            Write-Verbose "OS Name $OSName only supports OS Version $EnforcedOSVersion - overriding requested OS Version '$OSVersion'."
+        }
+        $OSVersion = $EnforcedOSVersion
     }
 
     # Function used for to convert raw array from support URL to a parsed array (Server 2022/2025 and Hotpatch)
@@ -414,8 +426,37 @@
         Return $ArrayList
     }
 
+    # Sort keys used to make final result ordering deterministic (see "Return filtered
+    # results" below). 'Availability date' is always a [String] in the emitted objects (the
+    # public contract) and happens to sort correctly today only because it's zero-padded
+    # ISO yyyy-MM-dd - these convert it to a real [datetime] for sorting purposes without
+    # touching the emitted property. Never used for "latest" ordering on its own: Windows 11
+    # 26H1 is build 28000 while 26H2 is 26300, so Build is only ever a tie-breaker.
+    Function ConvertTo-SortableDate {
+        Param($Value)
+        $Parsed = [Datetime]::MinValue
+        If ($null -ne $Value -and [Datetime]::TryParseExact(
+                [String]$Value, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$Parsed)) {
+            Return $Parsed
+        }
+        # Unparseable or the "0000-00-00" sentinel - sorts last under -Descending, never throws.
+        Return [Datetime]::MinValue
+    }
+
+    Function ConvertTo-SortableBuild {
+        Param($Value)
+        $Parsed = $null
+        If ($null -ne $Value -and [Version]::TryParse([String]$Value, [ref]$Parsed)) {
+            Return $Parsed
+        }
+        # Non-numeric Build text ("Security Update", "Unknown", "N/A") sorts last.
+        Return [Version]::new(0, 0)
+    }
+
     # Function used to get update release notes of specified OS as an array
     Function Get-ReleaseNotes {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Nested private helper, never exported - "Get-ReleaseNotes" names what it returns (multiple release notes), not a cmdlet-style noun.')]
         param (
             [string]$webpage,
             [string]$CategoryName
@@ -691,17 +732,14 @@
                         'Catalog URL' = "N/A"
         }
 
-        # Add / Sort Arrays
-        If ($OSName -eq "Win11Hotpatch" -or $OSName -eq "Server2022Hotpatch" -or $OSName -eq "Server2025Hotpatch") {
-            $Table = $Table | Sort-Object -Property 'Availability date' -Descending
-        }
-        ElseIf ($OSName -eq "Server2022") {
-            $Table = $Table + $Server2022RTM | Sort-Object -Property 'Availability date' -Descending
+        # Add RTM row not present in Windows Update History. Final ordering (all OS names,
+        # both branches) is applied once, uniformly, below - see "Return filtered results".
+        If ($OSName -eq "Server2022") {
+            $Table = $Table + $Server2022RTM
         }
         ElseIf ($OSName -eq "Server2025") {
-            $Table = $Table + $Server2025RTM | Sort-Object -Property 'Availability date' -Descending
+            $Table = $Table + $Server2025RTM
         }
-
     }
     # All other OS
     Else {
@@ -736,19 +774,30 @@
         }
 
         # Get version and table number to search of $OSVersion variable
-        $SearchVersion = ($TableMapping | Where-Object { $_.Version -like "Version $OSVersion*(OS build*)" } | Select-Object -Unique).Version
-        $SearchTable = ($TableMapping | Where-Object { $_.Version -like "Version $OSVersion*(OS build*)" } ).TableNumber
+        # -OSVersion is [ValidatePattern]-restricted to 4-digit or NNHN shapes, so it cannot itself
+        # contain wildcard metacharacters - but $MatchedVersions.Count is still checked explicitly
+        # (rather than trusting a scalar .Version/.TableNumber) as a defensive guard against ever
+        # matching more than one heading here.
+        $MatchedVersions = @($TableMapping | Where-Object { $_.Version -like "Version $OSVersion*(OS build*)" })
+
+        If ($MatchedVersions.Count -eq 0) {
+            $AvailableVersions = ($TableMapping.Version | ForEach-Object {
+                If ($_ -match '^Version\s+(\S+)') { $Matches[1] } Else { $_ }
+            }) -join ', '
+            Throw "Get-LatestOSBuild: OS version '$OSVersion' was not found on the $OSBase release-health page. Versions available: $AvailableVersions"
+        }
+        ElseIf ($MatchedVersions.Count -gt 1) {
+            Throw "Get-LatestOSBuild: OS version '$OSVersion' matched more than one version heading on the $OSBase release-health page ($(($MatchedVersions.Version) -join ', ')) - specify a more precise OS Version."
+        }
+
+        $SearchVersion = $MatchedVersions[0].Version
+        $SearchTable = $MatchedVersions[0].TableNumber
 
         # Perform search and build table
         $Table = @()
         $Table =  @(
             $Tables = @($HTML.DocumentNode.SelectNodes("//table"))
-            Try {
-                $Table = $Tables[$SearchTable]
-            }
-            Catch {
-                Throw "Get-LatestOSBuild: Operating system name and version combination not supported. OS Name: $OSname, OS Version: $OSVersion, Error: $($_.Exception.Message)"
-            }
+            $Table = $Tables[$SearchTable]
             $Titles = @()
             $Rows = @($Table.Descendants("tr"))
             Foreach ($Row in $Rows) {
@@ -825,6 +874,16 @@
             }
         )
     }
+
+    # Order every result set the same way, regardless of which branch produced it: newest
+    # Availability date first, Build as a tie-breaker for rows sharing a date (real on the
+    # Hotpatch pages - a Baseline and its accompanying update can land on the same day, and
+    # Sort-Object has no -Stable before PS 7, so an unbroken tie is otherwise
+    # non-deterministic across hosts/runs). The standard Win10/Win11/Server2016/2019/ServerSAC
+    # branch previously relied entirely on the source page already being newest-first.
+    $Table = @($Table | Sort-Object -Property `
+        @{Expression = { ConvertTo-SortableDate $_.'Availability date' }; Descending = $true}, `
+        @{Expression = { ConvertTo-SortableBuild $_.Build }; Descending = $true})
 
     # Return filtered results based upon parameters
     If ($ExcludePreview -eq $true -and $ExcludeOutOfBand -eq $true -and $BuildOnly -eq $true) {
